@@ -37,6 +37,8 @@ MAX_TILES = 16
 TITLE = "Video Wall"
 VIDEO_FPS = 30
 # A tile that falls this far behind may drop more than one frame per loop tick.
+# The wall-clock debt for audio-less tiles is capped here too, so a long stall
+# (suspend, hung mount) cannot make them fast-forward for minutes.
 MAX_CATCHUP_FRAMES = 60
 # How long to hold a tile's picture while its audio starts, before giving up
 # and playing the video anyway (a broken audio pipeline must not stay black).
@@ -506,6 +508,28 @@ def build_tile_audio_cmd(cfg: PipelineConfig, index: int) -> list[str] | None:
     ]
 
 
+# -------- Frame pacing --------
+
+
+def frames_to_show(
+    clock: float | None, frames_consumed: int, due: int, fps: int = VIDEO_FPS
+) -> int:
+    """How many frames of a tile to read now; 0 means "nothing is due yet".
+
+    With live audio the audio clock is the master: read up to the frame it
+    points at and drop the frames in between. Without audio the wall clock's
+    ``due`` frames are used.
+    """
+    if clock is None:
+        return max(0, due)
+    target = int(clock * fps)
+    if target < frames_consumed:
+        # The clock is behind the frame on screen (just after an audio timeout,
+        # or clock jitter): wait for the audio to catch up.
+        return 0
+    return target - frames_consumed + 1
+
+
 # -------- Keyboard mapping --------
 
 
@@ -701,51 +725,55 @@ class VideoWindow:
         paced by the wall clock, ``due`` frames per call.
         """
         for tile in self.playback:
-            if tile.video is None or tile.video.poll() is not None:
+            if tile.video is None:
+                continue
+            if tile.video.poll() is not None and len(tile.buffer) < self.frame_size:
+                # Decoder gone (EOF) and nothing left queued: _recycle_dead_tiles
+                # will replace this tile on the next tick.
                 continue
             if not tile.video_ready and not self._video_gate_open(tile):
                 continue
             self._present_frame(tile, due)
 
     def _present_frame(self, tile: TilePlayback, due: int) -> None:
-        clock = tile.clock()
-        if clock is None:
-            if due <= 0:
-                return
-            want = due * self.frame_size
-        else:
-            target = int(clock * VIDEO_FPS)
-            if target < tile.frames_consumed:
-                # The clock is behind the frame on screen (just after an audio
-                # timeout, or clock jitter): wait for the audio to catch up.
-                return
-            want = (target - tile.frames_consumed + 1) * self.frame_size
+        want = frames_to_show(tile.clock(), tile.frames_consumed, due)
+        if want <= 0:
+            return
 
-        self._read_frames(tile, want)
+        self._read_frames(tile, want * self.frame_size)
         available = len(tile.buffer) // self.frame_size
         if available == 0:
             return
-        # Show the newest frame available and drop the older ones (catch-up).
-        tile.frames_consumed += available
-        start = (available - 1) * self.frame_size
+        # A live decoder can be asked for more frames later, so drop everything
+        # stale and show the newest (catch-up). A finished one cannot, so its
+        # tail is played out at the due rate instead of being skipped.
+        live = tile.video is not None and tile.video.poll() is None
+        show = available if live else min(available, want)
+        tile.frames_consumed += show
+        start = (show - 1) * self.frame_size
         frame = bytes(tile.buffer[start : start + self.frame_size])
-        del tile.buffer[: available * self.frame_size]
+        del tile.buffer[: show * self.frame_size]
         tile.surface = pygame.image.frombuffer(
             frame, (self.cfg.cell_w, self.cfg.cell_h), "RGB"
         )
 
-    def _read_frames(self, tile: TilePlayback, want: int) -> None:
-        """Read until ``want`` bytes are buffered or the pipe runs dry."""
+    def _read_frames(self, tile: TilePlayback, want: int | None) -> None:
+        """Read until ``want`` bytes are buffered, or until the pipe is empty.
+
+        ``want=None`` drains a finished decoder, which can have the whole tail of
+        a short clip sitting in the pipe.
+        """
         if tile.video is None or tile.video.stdout is None:
             return
         fd = tile.video.stdout.fileno()
-        while len(tile.buffer) < want:
+        while want is None or len(tile.buffer) < want:
+            # Bounded so a big catch-up cannot allocate a huge chunk at once.
+            limit = self.frame_size * 8
+            if want is not None:
+                limit = min(limit, want - len(tile.buffer))
             try:
-                # Bounded so a big catch-up cannot allocate a huge chunk at once.
-                chunk = os.read(
-                    fd, min(want - len(tile.buffer), self.frame_size * 8)
-                )
-            except (BlockingIOError, InterruptedError, OSError):
+                chunk = os.read(fd, limit)
+            except OSError:
                 return
             if not chunk:
                 return
@@ -894,17 +922,41 @@ class VideoWindow:
             self._frames_due = 1.0
         else:
             self._frames_due += (now - self._last_tick) * VIDEO_FPS
+            # Forget anything beyond the catch-up cap: after a long stall
+            # (suspend, hung mount) tiles must not fast-forward for minutes.
+            self._frames_due = min(self._frames_due, MAX_CATCHUP_FRAMES)
             self._last_tick = now
         due = int(self._frames_due)
         self._frames_due -= due
-        return min(due, MAX_CATCHUP_FRAMES)
+        return due
 
     def _recycle_dead_tiles(self) -> None:
-        """Replace a tile whose decoder exited (EOF, corrupt file, …)."""
+        """Restart a tile whose decoder exited: EOF moves on, a crash bans."""
         for i, tile in enumerate(self.playback):
-            if tile.video is not None and tile.video.poll() is not None:
+            if tile.video is None or tile.video.poll() is None:
+                continue
+            if tile.video.returncode == 0 and len(tile.buffer) < self.frame_size:
+                # The pipe holds whatever ffmpeg wrote before exiting; a small
+                # cell can fit the whole tail of a clip. Show it before moving on.
+                self._read_frames(tile, None)
+            if len(tile.buffer) >= self.frame_size:
+                continue
+            if tile.video.returncode == 0:
+                # End of file (no --loop): play something else, no ban.
+                self._replace_tile(i)
+            elif self.cfg.hwaccel.mode is not None:
+                # The decoder could not handle this file with hardware decode.
+                # Retry in software for the rest of the run instead of banning.
+                print(
+                    "[warn] decoder failed with hardware acceleration — "
+                    "falling back to software",
+                    file=sys.stderr,
+                )
+                self.cfg.hwaccel = HwAccelConfig()
+                self._start_tile(i)  # same file and position, software decode
+            else:
                 self._replace_tile(i, ban=self.cfg.tiles[i].path)
-                return
+            return
 
     def run(self) -> None:
         """Start every tile and loop until the user quits."""
