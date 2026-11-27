@@ -20,10 +20,14 @@ Single-window video wall that plays multiple videos in a grid, using a **pygame*
 - **Aspect-preserving display**: if the window/display aspect differs from the grid
   (e.g. a tiling compositor resizes the window), the wall is letterboxed with black bars
   instead of being stretched.
-- Hardware decode: `--hwaccel {auto,off,cuda,vaapi}` with runtime-CUDA detection.
+- Hardware decode: `--hwaccel {auto,off,cuda,vaapi}` with runtime-CUDA detection. If a
+  decoder rejects a file with hardware decode, the run falls back to software instead of
+  skipping the video.
 - Recursive file discovery with `--recursive` (top-level only by default).
 - Randomized starting offset within `--start-pct`/`--end-pct` of duration.
-- Deterministic runs with `--seed`.
+- Deterministic runs with `--seed` (same pool and seed → same tiles and seeks).
+- A tile whose video ends (no `--loop`) moves on to another file; only a decoder that
+  fails to open a file bans it for the rest of the run.
 - Explicit grid layout: `--grid 3x3`, `--grid 2x3`, etc.
 - Tile border: `--border N` adds N-pixel black gap between tiles.
 - Fullscreen: `--fullscreen` / `-f`.
@@ -104,12 +108,18 @@ per tile: ffmpeg (audio only)         ──wav pipe──────▶ ffplay
   into the wall and scales the wall to the window.
 - **Per-tile audio**: each tile runs its own ffmpeg→ffplay chain; the sound server mixes
   the streams. `--volume` is applied per stream and `--audio-mode one` starts a single chain.
+  In `one` mode the wall keeps a chain alive: if the owning tile is replaced by a clip
+  without an audio track, the next tile that has one takes over.
 - **Isolated tile changes**: replacing or seeking a tile kills and restarts only that tile's
   processes. Other tiles keep decoding and keep their playback position.
+- **Choice of file**: startup probes the pool and caches the results; replacements only look
+  at that cache (an unprobed file is tried and banned if the decoder rejects it), so the
+  render loop never waits for `ffprobe`.
 - **A/V sync**: each tile's ffplay is SIGSTOPped at spawn; once that tile's first video frame
   is ready, audio is released and the video is held until ffplay's clock actually starts.
   This absorbs the audio pipeline's seek/startup latency (large for 4K/NFS), so the video
-  can't start first and stay ahead of the audio.
+  can't start first and stay ahead of the audio. If ffplay dies, the picture is released
+  immediately instead of waiting for the `AUDIO_START_TIMEOUT`.
 - **Audio is the master clock**: after that, each tile shows the frame whose position matches
   ffplay's audio clock, dropping frames to stay on it. Wall-clock pacing alone let a stall
   (tile restart, VAAPI hiccup) permanently lose video time — the video drifted further behind
@@ -117,7 +127,10 @@ per tile: ffmpeg (audio only)         ──wav pipe──────▶ ffplay
   fall back to the wall clock.
 - **Presentation**: the wall clock decides how many 1/30 s frames an audio-less tile should
   advance per iteration; older frames are dropped so a tile stays current (never races,
-  never freezes).
+  never freezes). The decision lives in the pure `frames_to_show()` helper (see tests).
+- **End of file**: a decoder that exits cleanly has finished its clip (or, with `--loop`,
+  never). Anything it wrote into the pipe is still shown first, then the tile moves on to
+  another random file. Only a non-zero exit bans the file.
 - **Scaling**: the composited wall is scaled to *fit* the current window, centred with black
   bars, so a tiling compositor resizing the window cannot stretch the grid.
 
@@ -127,8 +140,17 @@ per tile: ffmpeg (audio only)         ──wav pipe──────▶ ffplay
 - The pygame AVX2 compile-time warning can be ignored (performance impact negligible).
 - Previous `--fast` flag removed — always uses rawvideo pipe (lowest latency).
 
-## Linting
+## Tests and linting
 
 ```bash
-ruff check .
+ruff check .          # lint
+python3 -m pytest     # unit tests (no display or ffmpeg needed)
+```
+
+The tests cover seek clamping/wrapping, grid parsing, the tile-key mapping, the frame
+pacing decision and the ffmpeg argv builders. Running the wall itself still needs a
+desktop session and a folder of videos:
+
+```bash
+python3 video-wall.py ~/videos --count 4 --no-audio --hwaccel off   # smoke test
 ```
