@@ -5,7 +5,7 @@ pkgs.mkShell {
     ffmpeg
     python3
     python3Packages.pygame
-    python3Packages.pillow
+    python3Packages.pytest
     ruff
   ];
 }
