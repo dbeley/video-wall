@@ -455,6 +455,25 @@ def tile_filter_chain(cfg: PipelineConfig, tile: TileState) -> list[str]:
     return ops
 
 
+def ffmpeg_head(cfg: PipelineConfig) -> list[str]:
+    """Common start of every ffmpeg argv (banner and log level)."""
+    return ["ffmpeg", "-hide_banner", "-loglevel", "info" if cfg.verbose else "error"]
+
+
+def ffmpeg_input(cfg: PipelineConfig, tile: TileState) -> list[str]:
+    """Looping plus the fast seek to this tile's position, before ``-i``."""
+    args = ["-stream_loop", "-1"] if cfg.loop else []
+    return args + ["-ss", f"{tile.seek:.3f}", "-i", str(tile.path.absolute())]
+
+
+def audio_tile_for(cfg: PipelineConfig) -> int | None:
+    """Tile that owns the audio chain in ``--audio-mode=one`` (None = no track)."""
+    with_audio = [i for i, t in enumerate(cfg.tiles) if t.metadata.has_audio]
+    if not with_audio:
+        return None
+    return cfg.audio_tile if cfg.audio_tile in with_audio else with_audio[0]
+
+
 def build_tile_video_cmd(cfg: PipelineConfig, index: int) -> list[str]:
     """ffmpeg argv for one tile: cell-sized raw RGB24 frames on stdout.
 
@@ -462,15 +481,13 @@ def build_tile_video_cmd(cfg: PipelineConfig, index: int) -> list[str]:
     other tiles' decoders.
     """
     tile = cfg.tiles[index]
-    args = ["ffmpeg", "-hide_banner", "-loglevel", "info" if cfg.verbose else "error"]
+    args = ffmpeg_head(cfg)
     if cfg.hwaccel.vaapi_device:
         args += ["-vaapi_device", cfg.hwaccel.vaapi_device]
-    if cfg.loop:
-        args += ["-stream_loop", "-1"]
     mode = hw_mode(cfg, tile)
     if mode:
         args += ["-hwaccel", mode, "-hwaccel_output_format", mode]
-    args += ["-ss", f"{tile.seek:.3f}", "-i", str(tile.path.absolute())]
+    args += ffmpeg_input(cfg, tile)
     args += ["-an", "-vf", ",".join(tile_filter_chain(cfg, tile))]
     args += ["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     return args
@@ -488,19 +505,9 @@ def build_tile_audio_cmd(cfg: PipelineConfig, index: int) -> list[str] | None:
     tile = cfg.tiles[index]
     if not tile.metadata.has_audio:
         return None
-    if cfg.audio_mode == "one":
-        with_audio = [i for i, t in enumerate(cfg.tiles) if t.metadata.has_audio]
-        # Fall back to the first audible tile if --audio-tile is out of range.
-        chosen = cfg.audio_tile if cfg.audio_tile in with_audio else with_audio[0]
-        if index != chosen:
-            return None
-    return [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "info" if cfg.verbose else "error",
-        "-ss", f"{tile.seek:.3f}",
-        "-i", str(tile.path.absolute()),
+    if cfg.audio_mode == "one" and index != audio_tile_for(cfg):
+        return None
+    return ffmpeg_head(cfg) + ffmpeg_input(cfg, tile) + [
         "-vn",
         "-af", f"aresample=async=1:min_hard_comp=0.100,volume={cfg.volume}",
         "-c:a", "pcm_s16le", "-ar", str(cfg.audio_rate),
@@ -591,6 +598,7 @@ class VideoWindow:
         # Wall-clock frame budget, for tiles that have no audio to follow.
         self._last_tick: float | None = None
         self._frames_due = 0.0
+        self._audio_fixup = False  # guard against _ensure_one_audio_tile recursion
 
     # ----- Tile lifecycle -----
 
@@ -604,6 +612,33 @@ class VideoWindow:
         if self.paused:
             signal_proc(tile.video, signal.SIGSTOP)
             signal_proc(tile.audio_ffmpeg, signal.SIGSTOP)
+        self._ensure_one_audio_tile()
+
+    def _ensure_one_audio_tile(self) -> None:
+        """Keep audio alive when --audio-mode=one's tile became silent.
+
+        The audio owner is replaced by a clip without a track, so it spawned no
+        chain and every other tile was told "not you". Restart the next tile
+        that has a track, so picture and sound start together again.
+        """
+        if self.cfg.audio_mode != "one" or self.cfg.no_audio or self._audio_fixup:
+            return
+        if shutil.which("ffplay") is None:
+            return  # no player to move the chain to
+        playing_audio = any(
+            t.audio_player is not None or t.audio_ffmpeg is not None
+            for t in self.playback
+        )
+        if playing_audio:
+            return
+        chosen = audio_tile_for(self.cfg)
+        if chosen is None or self.playback[chosen].video is None:
+            return  # nothing audible, or that tile has not been started yet
+        self._audio_fixup = True
+        try:
+            self._start_tile(chosen)
+        finally:
+            self._audio_fixup = False
 
     def _stop_playback(self, tile: TilePlayback) -> None:
         kill_proc(tile.video)
@@ -701,6 +736,11 @@ class VideoWindow:
             self._read_frames(tile, self.frame_size)
             if len(tile.buffer) < self.frame_size:
                 return False
+        if tile.audio_player is not None and tile.audio_player.poll() is not None:
+            # ffplay died (no sound server, bad device): no clock will arrive,
+            # so do not hold the picture for it.
+            tile.video_ready = True
+            return True
         if tile.audio_released_at is None:
             tile.audio_released_at = time.monotonic()
         if tile.audio_held:
