@@ -610,7 +610,6 @@ class VideoWindow:
         self.frame_size = cfg.cell_w * cfg.cell_h * 3
 
         pygame.display.init()
-        pygame.key.set_repeat(300, 80)
         flags = pygame.FULLSCREEN | pygame.SCALED if cfg.fullscreen else 0
         self.screen = pygame.display.set_mode((self.wall_w, self.wall_h), flags)
         pygame.display.set_caption(TITLE)
@@ -618,6 +617,9 @@ class VideoWindow:
             pygame.mouse.set_visible(False)
 
         self.wall = pygame.Surface((self.wall_w, self.wall_h))
+        # Reused destination for the fit-and-centre scale in _draw, so a resized
+        # window does not allocate a full-screen surface every frame.
+        self.scaled: pygame.Surface | None = None
         # Where the wall was last blitted: (off_x, off_y, dst_w, dst_h). Used to
         # map a window-space mouse click back to a tile.
         self.dst_rect: tuple[int, int, int, int] | None = None
@@ -880,9 +882,10 @@ class VideoWindow:
             off_y = (win_h - dst_h) // 2
             self.dst_rect = (off_x, off_y, dst_w, dst_h)
             self.screen.fill((0, 0, 0))
-            self.screen.blit(
-                pygame.transform.scale(self.wall, (dst_w, dst_h)), (off_x, off_y)
-            )
+            if self.scaled is None or self.scaled.get_size() != (dst_w, dst_h):
+                self.scaled = pygame.Surface((dst_w, dst_h))
+            pygame.transform.scale(self.wall, (dst_w, dst_h), self.scaled)
+            self.screen.blit(self.scaled, (off_x, off_y))
         pygame.display.flip()
 
     # ----- Input -----
@@ -953,6 +956,7 @@ class VideoWindow:
     def _replace_tile(self, index: int, ban: Path | None = None) -> None:
         if ban is not None:
             self.banned.add(ban)
+        self._pending_seek = None  # a replace cancels an armed seek
         path = self._pick_replacement(index)
         self.cfg.tiles[index] = TileState(
             path, random_seek(path, self.cfg.loop, self.start_pct, self.end_pct)
@@ -1136,6 +1140,14 @@ def main() -> None:
 
     if args.count < 1 or args.count > MAX_TILES:
         raise SystemExit(f"--count must be between 1 and {MAX_TILES}.")
+    if args.cell_width < 1 or args.cell_height < 1:
+        raise SystemExit("--cell-width and --cell-height must be at least 1 px.")
+    if args.border < 0:
+        raise SystemExit("--border must not be negative.")
+    if args.audio_rate < 1:
+        raise SystemExit("--audio-rate must be at least 1 Hz.")
+    if not 0.0 <= args.start_pct < args.end_pct <= 1.0:
+        raise SystemExit("Need 0 <= --start-pct < --end-pct <= 1.")
     grid = parse_grid(args.grid)
     if grid and grid[0] * grid[1] < args.count:
         raise SystemExit(
@@ -1191,6 +1203,8 @@ def main() -> None:
         VideoWindow(cfg, pool, args.start_pct, args.end_pct).run()
     except pygame.error as exc:
         raise SystemExit(f"Cannot open display: {exc}")
+    except KeyboardInterrupt:
+        pass  # Ctrl+C: run()'s finally already stopped every decoder
 
 
 if __name__ == "__main__":
