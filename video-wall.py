@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -198,7 +198,11 @@ _metadata_cache: dict[Path, VideoMeta] = {}
 
 
 def get_metadata(path: Path) -> VideoMeta:
-    """Probe a file once and cache the result."""
+    """Probe a file once and cache the result.
+
+    A failed probe is *not* cached: a network blip or a file that is still being
+    copied must not exclude that video for the rest of the run.
+    """
     cached = _metadata_cache.get(path)
     if cached is not None:
         return cached
@@ -215,40 +219,64 @@ def get_metadata(path: Path) -> VideoMeta:
             str(path),
         ]
     )
+    if not out:
+        return VideoMeta(None, False, False, None)
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        print(f"[warn] cannot parse ffprobe output for {path}: {exc}", file=sys.stderr)
+        return VideoMeta(None, False, False, None)
+    if not isinstance(data, dict):
+        return VideoMeta(None, False, False, None)
 
     duration: float | None = None
     has_audio = False
     has_video = False
     video_codec: str | None = None
-    try:
-        data = json.loads(out) if out else {}
-        duration_text = (data.get("format") or {}).get("duration")
-        if duration_text:
+    duration_text = (data.get("format") or {}).get("duration")
+    if duration_text:
+        try:
             duration = float(duration_text)
-        for stream in data.get("streams") or []:
-            kind = (stream.get("codec_type") or "").lower()
-            has_audio = has_audio or kind == "audio"
-            if kind == "video":
-                has_video = True
-                codec = stream.get("codec_name")
-                if video_codec is None and isinstance(codec, str):
-                    video_codec = codec.lower()
-    except (ValueError, TypeError, AttributeError) as exc:
-        print(f"[warn] cannot parse ffprobe output for {path}: {exc}", file=sys.stderr)
+        except (TypeError, ValueError):
+            duration = None
+    for stream in data.get("streams") or []:
+        if not isinstance(stream, dict):
+            continue
+        kind = (stream.get("codec_type") or "").lower()
+        has_audio = has_audio or kind == "audio"
+        if kind == "video":
+            has_video = True
+            codec = stream.get("codec_name")
+            if video_codec is None and isinstance(codec, str):
+                video_codec = codec.lower()
 
     meta = VideoMeta(duration, has_audio, has_video, video_codec)
     _metadata_cache[path] = meta
     return meta
 
 
-def is_valid_video(path: Path) -> bool:
-    """Cached, cheap bail-out on stubs: needs a video stream and real bytes."""
-    if not get_metadata(path).has_video:
+def cached_is_valid(path: Path) -> bool:
+    """Playability from the probe cache only — safe to call in the render loop.
+
+    A file nobody has probed yet is assumed good: the decoder rejects it and
+    ``_recycle_dead_tiles`` bans it, which is cheaper than an ffprobe stall
+    while the wall is running.
+    """
+    meta = _metadata_cache.get(path)
+    if meta is None:
+        return True
+    if not meta.has_video:
         return False
     try:
         return path.stat().st_size >= MIN_FILE_SIZE
     except OSError:
         return False
+
+
+def is_valid_video(path: Path) -> bool:
+    """Probe a file and decide whether it is playable (startup only)."""
+    get_metadata(path)
+    return cached_is_valid(path)
 
 
 # -------- Seeking --------
@@ -308,7 +336,9 @@ def pick_videos(
             executor.submit(is_valid_video, path): path
             for path in candidates[: count * 20]
         }
-        for future in as_completed(futures):
+        # Consume the probes in candidate order, not in completion order: with
+        # --seed the tile/file mapping must not depend on ffprobe timing.
+        for future, path in futures.items():
             checked += 1
             if checked % 5 == 0:
                 print(
@@ -319,7 +349,7 @@ def pick_videos(
                     flush=True,
                 )
             if future.result():
-                selected.append(futures[future])
+                selected.append(path)
                 if len(selected) >= count:
                     # Leave the remaining probes queued but unfinished.
                     executor.shutdown(wait=False, cancel_futures=True)
@@ -941,10 +971,17 @@ class VideoWindow:
         for group in groups:
             random.shuffle(group)
             for path in group:
-                if path not in self.banned and is_valid_video(path):
+                # cached_is_valid never probes, so the render loop cannot stall.
+                if path not in self.banned and cached_is_valid(path):
                     if self.cfg.verbose:
                         print(f"[info] replace: {path.name}", file=sys.stderr)
                     return path
+        if self.banned:
+            # Everything got banned at some point (files that just ended, or a
+            # hwaccel problem that is now fixed): start over instead of
+            # replaying one file forever.
+            self.banned.clear()
+            return self._pick_replacement(index)
         return current
 
     def _seek_tile(self, index: int, delta: float) -> None:
